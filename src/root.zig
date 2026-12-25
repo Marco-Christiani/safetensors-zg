@@ -1,6 +1,5 @@
 //! Implements the safetensors format https://huggingface.co/docs/safetensors/index
 const std = @import("std");
-const native_endian = @import("builtin").target.cpu.arch.endian();
 const build_options = @import("build_options");
 
 pub const Error = error{
@@ -198,7 +197,8 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
     const totalSize = 8 + padded_len + offset;
     var out_buffer = try allocator.alloc(u8, totalSize);
 
-    std.mem.writePackedInt(u64, out_buffer[0..8], 0, json_len, native_endian);
+    // The spec mandates a little-endian u64 header size, independent of host endianness.
+    std.mem.writePackedInt(u64, out_buffer[0..8], 0, json_len, .little);
 
     // Copy header and pad with spaces
     @memcpy(out_buffer[8 .. 8 + json_len], header);
@@ -279,7 +279,7 @@ pub const SafeTensorsFile = struct {
     /// Deserialize a SafeTensors file from a byte buffer.
     pub fn deserialize(data: []const u8, allocator: std.mem.Allocator) !Self {
         if (data.len < 8) return Error.BufferTooSmall;
-        const header_size = std.mem.readPackedInt(u64, data[0..8], 0, native_endian);
+        const header_size = std.mem.readPackedInt(u64, data[0..8], 0, .little);
         if (header_size > MAX_HEADER_SIZE) return Error.HeaderOverflow;
         const header_end = 8 + header_size;
         if (header_end > data.len) return Error.BufferTooSmall;
@@ -692,6 +692,31 @@ test "serialize one caller-owned tensor" {
     try testing.expectEqualSlices(u8, &data, view.data);
 }
 
+test "header size is little-endian per spec" {
+    const testing = std.testing;
+    const shape = [_]usize{3};
+    const data align(8) = [_]u8{ 1, 2, 3 };
+    var backing = [_]Tensor{.{
+        .name = "value",
+        .dtype = .u8,
+        .shape = &shape,
+        .data = &data,
+    }};
+    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+
+    const bytes = try serializeTensors(tensors, testing.allocator);
+    defer testing.allocator.free(bytes);
+
+    const expected_header = "{\"value\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}";
+    try testing.expectEqualSlices(u8, expected_header, bytes[8 .. 8 + expected_header.len]);
+
+    // The 8-byte size prefix must be the little-endian encoding of the JSON
+    // length, independent of host endianness (safetensors spec).
+    var expected_prefix: [8]u8 = undefined;
+    std.mem.writeInt(u64, &expected_prefix, expected_header.len, .little);
+    try testing.expectEqualSlices(u8, &expected_prefix, bytes[0..8]);
+}
+
 test "deserialize" {
     const allocator = std.testing.allocator;
 
@@ -716,7 +741,7 @@ test "deserialize" {
     defer allocator.free(aligned_buffer);
 
     // Write header size
-    std.mem.writePackedInt(u64, aligned_buffer[0..8], 0, header_size, native_endian);
+    std.mem.writePackedInt(u64, aligned_buffer[0..8], 0, header_size, .little);
 
     // Write header and pad to 8-byte boundary
     @memcpy(aligned_buffer[8 .. 8 + header_size], header);
